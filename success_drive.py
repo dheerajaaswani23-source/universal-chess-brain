@@ -5,7 +5,7 @@ import numpy as np
 
 
 class SuccessDriveModule:
-    def __init__(self, state_path: str = "success_drive_state.json", ambition: float = 0.35, draw_aversion: float = 0.20, window: int = 100):
+    def __init__(self, state_path: str = "success_drive_state.json", ambition: float = 0.45, draw_aversion: float = 0.35, window: int = 100):
         self.state_path = state_path
         self.ambition = float(np.clip(ambition, 0.0, 1.0))
         self.draw_aversion = float(np.clip(draw_aversion, 0.0, 1.0))
@@ -18,17 +18,19 @@ class SuccessDriveModule:
     def shape_value(self, raw_value: float) -> float:
         v = float(np.clip(raw_value, -1.0, 1.0))
         shaped = v
+        # Boost decisive positive paths non-linearly
         if v > 0.0:
-            shaped += self.ambition * self.drive_multiplier * (v ** 2) * 0.25
-        if abs(v) < 0.15 and self.best_outcome_seen > 0.0:
-            shaped -= self.draw_aversion * 0.15
+            shaped += self.ambition * self.drive_multiplier * (v ** 2) * 0.30
+        # Always penalize flat draw/stagnation territory so the brain pushes for a result
+        if abs(v) < 0.15:
+            shaped -= self.draw_aversion * self.drive_multiplier * 0.25
         return float(np.clip(shaped, -1.0, 1.0))
 
     def shape_policy_scores(self, policy_probs: np.ndarray, valid_actions: list[int]) -> np.ndarray:
         probs = np.asarray(policy_probs, dtype=np.float32).copy()
         if not valid_actions:
             return probs
-        power = 1.0 + 0.35 * self.ambition * self.drive_multiplier
+        power = 1.0 + 0.40 * self.ambition * self.drive_multiplier
         mask = np.zeros_like(probs)
         mask[valid_actions] = 1.0
         adjusted = np.power(np.maximum(probs, 1e-8), power) * mask
@@ -46,7 +48,7 @@ class SuccessDriveModule:
             if swing > 0.25:
                 sims *= 1.0 + min(0.6, swing)
         if abs(current_value) < 0.25:
-            sims *= 1.15
+            sims *= 1.20
         return max(16, int(round(sims)))
 
     def record_outcome(self, outcome: float, base_simulations: int = 80) -> dict:
@@ -55,10 +57,11 @@ class SuccessDriveModule:
         if val > self.best_outcome_seen:
             self.best_outcome_seen = val
         avg_recent = float(np.mean(self.recent_outcomes))
-        if avg_recent < 0.0:
-            self.drive_multiplier = min(1.6, round(self.drive_multiplier + 0.05, 2))
-        elif avg_recent > 0.4:
-            self.drive_multiplier = max(0.9, round(self.drive_multiplier - 0.02, 2))
+        # Raise drive whenever outcomes are losing OR stuck in draws (<= 0.1)
+        if avg_recent <= 0.10:
+            self.drive_multiplier = min(1.75, round(self.drive_multiplier + 0.05, 2))
+        elif avg_recent > 0.45:
+            self.drive_multiplier = max(0.95, round(self.drive_multiplier - 0.02, 2))
         rep = self.summary(base_simulations)
         with open(self.state_path, "w", encoding="utf-8") as f:
             json.dump(rep, f, indent=2)
