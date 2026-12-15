@@ -10,18 +10,21 @@ class SelfObservatoryModule:
         self.snapshot_path = snapshot_path
         self.recent_turns = deque(maxlen=buffer_size)
         self.anomalies = deque(maxlen=50)
-        self.last_value = None
+        self.last_value_by_side = {}
         self.total_observations = 0
 
     def reset_episode(self):
-        self.last_value = None
+        self.last_value_by_side = {}
 
     def record_turn(self, episode_id: int, turn_idx: int, chosen_action: int, prior_probs: np.ndarray, mcts_policy: np.ndarray, value_estimate: float, simulations_used: int, realization_state: dict | None = None, drive_state: dict | None = None, action_label: str | None = None) -> dict:
         self.total_observations += 1
         prior_arr = np.asarray(prior_probs, dtype=np.float32)
         post_arr = np.asarray(mcts_policy, dtype=np.float32)
         policy_shift = float(0.5 * np.sum(np.abs(post_arr - prior_arr)))
-        value_delta = 0.0 if self.last_value is None else float(value_estimate - self.last_value)
+
+        side = turn_idx % 2
+        prev_side_val = self.last_value_by_side.get(side)
+        value_delta = 0.0 if prev_side_val is None else float(value_estimate - prev_side_val)
 
         top_idx = np.argsort(post_arr)[::-1][:3]
         top_candidates = [
@@ -30,8 +33,8 @@ class SelfObservatoryModule:
         ]
 
         flags = []
-        if abs(value_delta) > 0.5:
-            flags.append("sharp_value_swing")
+        if abs(value_delta) > 0.45:
+            flags.append("true_position_swing")
         if top_candidates and top_candidates[0]["mcts_share"] > 0.92 and policy_shift < 0.05:
             flags.append("unquestioned_lock")
         if flags:
@@ -50,7 +53,7 @@ class SelfObservatoryModule:
             "top_candidates": top_candidates,
             "flags": flags,
         }
-        self.last_value = float(value_estimate)
+        self.last_value_by_side[side] = float(value_estimate)
         self.recent_turns.append(entry)
 
         with open(self.trace_path, "a", encoding="utf-8") as f:
