@@ -85,8 +85,9 @@ class UniversalBrain:
         rec_sims = self.self_realization.recommended_simulations(base_simulations)
         sims = self.success_drive.compute_turn_simulations(rec_sims, root_eval, self.last_root_value)
 
+        valid_actions = env.get_valid_actions()
         root = MCTSNode(prior=1.0)
-        for a in env.get_valid_actions():
+        for a in valid_actions:
             root.children[a] = MCTSNode(prior=float(prior_probs[a]))
 
         for _ in range(sims):
@@ -125,19 +126,32 @@ class UniversalBrain:
                 n.value_sum += v
                 v = -v
 
-        counts = np.zeros(self.action_size, dtype=np.float32)
+        counts = np.zeros(self.action_size, dtype=np.float64)
         for a, child in root.children.items():
             counts[a] = child.visits
 
-        if temperature == 0:
-            chosen = int(np.argmax(counts))
+        total_visits = float(counts.sum())
+        if temperature is None or temperature <= 1e-3 or total_visits <= 0:
+            if total_visits > 0:
+                chosen = int(np.argmax(counts))
+            else:
+                chosen = int(random.choice(valid_actions))
         else:
-            p = counts ** (1.0 / temperature)
-            p /= p.sum()
-            chosen = int(np.random.choice(self.action_size, p=p))
+            max_c = float(counts.max())
+            scaled = np.clip(counts / max(max_c, 1e-12), 0.0, 1.0)
+            p = scaled ** (1.0 / float(temperature))
+            p[~np.isfinite(p)] = 0.0
+            p_sum = float(p.sum())
+            if p_sum > 0:
+                p /= p_sum
+                chosen = int(np.random.choice(self.action_size, p=p))
+            else:
+                chosen = int(np.argmax(counts))
 
-        policy_target = counts / max(float(counts.sum()), 1.0)
+        policy_target = (counts / max(total_visits, 1.0)).astype(np.float32)
         confidence = float(-root.q_value)
+        if not math.isfinite(confidence):
+            confidence = 0.0
         self.last_root_value = confidence
 
         label = action_label_fn(chosen) if action_label_fn else None
@@ -153,7 +167,7 @@ class UniversalBrain:
             drive_state=self.success_drive.summary(base_simulations),
             action_label=label,
         )
-        return chosen, policy_target, confidence
+        return chosen, policy_target.astype(np.float32), confidence
 
     def self_modify(self, episode_records: list[dict], final_outcome: float, base_simulations: int = 60, batch_size: int = 32, epochs: int = 3):
         self.self_observatory.reset_episode()
