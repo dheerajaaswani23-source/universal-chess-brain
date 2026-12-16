@@ -9,6 +9,8 @@ import torch.nn.functional as F
 from self_realization import SelfRealizationModule
 from success_drive import SuccessDriveModule
 from self_observatory import SelfObservatoryModule
+from ideal_ambition import IdealAmbitionModule
+from fear_of_losing import FearOfLosingModule
 
 
 class PolicyValueNet(nn.Module):
@@ -52,6 +54,8 @@ class UniversalBrain:
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=lr, weight_decay=1e-4)
         self.memory = deque(maxlen=20000)
 
+        self.ideal_ambition = IdealAmbitionModule()
+        self.fear_of_losing = FearOfLosingModule()
         self.self_realization = SelfRealizationModule()
         self.success_drive = SuccessDriveModule()
         self.self_observatory = SelfObservatoryModule()
@@ -59,6 +63,10 @@ class UniversalBrain:
 
         if os.path.exists(weights_path):
             self.net.load_state_dict(torch.load(weights_path, map_location=self.device))
+
+    def _shape_combined_value(self, raw_value: float) -> float:
+        v = self.fear_of_losing.shape_value(raw_value)
+        return self.success_drive.shape_value(v)
 
     @torch.no_grad()
     def predict(self, env):
@@ -76,14 +84,15 @@ class UniversalBrain:
         else:
             probs[valid] = 1.0 / len(valid)
         shaped_probs = self.success_drive.shape_policy_scores(probs, valid)
-        shaped_val = self.success_drive.shape_value(float(val.item()))
+        shaped_val = self._shape_combined_value(float(val.item()))
         return shaped_probs, shaped_val
 
     def think(self, env, base_simulations: int = 60, temperature: float = 0.1, episode_id: int = 0, turn_idx: int = 0, action_label_fn=None):
         prior_probs, root_eval = self.predict(env)
-        c_puct = self.self_realization.adaptive_c_puct
+        c_puct = self.self_realization.adaptive_c_puct + self.fear_of_losing.exploration_boost()
         rec_sims = self.self_realization.recommended_simulations(base_simulations)
-        sims = self.success_drive.compute_turn_simulations(rec_sims, root_eval, self.last_root_value)
+        driven_sims = self.success_drive.compute_turn_simulations(rec_sims, root_eval, self.last_root_value)
+        sims = max(16, int(round(driven_sims * self.fear_of_losing.simulation_boost())))
 
         valid_actions = env.get_valid_actions()
         root = MCTSNode(prior=1.0)
@@ -119,7 +128,7 @@ class UniversalBrain:
                     node.children[a] = MCTSNode(prior=float(c_probs[a]))
                 v = leaf_v
             else:
-                v = self.success_drive.shape_value(-reward)
+                v = self._shape_combined_value(-reward)
 
             for n in reversed(path):
                 n.visits += 1
@@ -132,10 +141,7 @@ class UniversalBrain:
 
         total_visits = float(counts.sum())
         if temperature is None or temperature <= 1e-3 or total_visits <= 0:
-            if total_visits > 0:
-                chosen = int(np.argmax(counts))
-            else:
-                chosen = int(random.choice(valid_actions))
+            chosen = int(np.argmax(counts)) if total_visits > 0 else int(random.choice(valid_actions))
         else:
             max_c = float(counts.max())
             scaled = np.clip(counts / max(max_c, 1e-12), 0.0, 1.0)
@@ -154,6 +160,10 @@ class UniversalBrain:
             confidence = 0.0
         self.last_root_value = confidence
 
+        realization_snap = self.self_realization.summary(base_simulations)
+        realization_snap["ideal_ambition"] = self.ideal_ambition.summary()
+        realization_snap["fear_of_losing"] = self.fear_of_losing.summary()
+
         label = action_label_fn(chosen) if action_label_fn else None
         self.self_observatory.record_turn(
             episode_id=episode_id,
@@ -163,27 +173,49 @@ class UniversalBrain:
             mcts_policy=policy_target,
             value_estimate=confidence,
             simulations_used=sims,
-            realization_state=self.self_realization.summary(base_simulations),
+            realization_state=realization_snap,
             drive_state=self.success_drive.summary(base_simulations),
             action_label=label,
         )
-        return chosen, policy_target.astype(np.float32), confidence
+        return chosen, policy_target, confidence
 
     def self_modify(self, episode_records: list[dict], final_outcome: float, base_simulations: int = 60, batch_size: int = 32, epochs: int = 3):
         self.self_observatory.reset_episode()
         outcome = float(final_outcome)
         for rec in reversed(episode_records):
-            rec["actual_value"] = self.success_drive.shape_value(outcome)
+            rec["actual_value"] = self._shape_combined_value(outcome)
             self.memory.append((rec["state"], rec["policy_target"], rec["actual_value"]))
             outcome = -outcome
 
-        realization_report = self.self_realization.observe_episode(episode_records, final_outcome, base_simulations)
-        drive_report = self.success_drive.record_outcome(final_outcome, base_simulations)
+        # 1. Measure gap from Ideal Ambition (100% win standard)
+        ambition_report = self.ideal_ambition.record_episode(final_outcome)
 
+        # 2. Update Fear of Losing & Frustration from outcome + ambition gap
+        fear_report = self.fear_of_losing.record_outcome(final_outcome, ambition_gap=ambition_report["ambition_gap"])
+
+        # 3. Frustration + Ambition Gap heighten Self-Realization scrutiny & exploration
+        realization_report = self.self_realization.observe_episode(episode_records, final_outcome, base_simulations)
+        awareness_urgency = min(1.0, ambition_report["awareness_pressure"] * 0.5 + fear_report["awareness_boost"])
+        if awareness_urgency > 0.25:
+            self.self_realization.adaptive_c_puct = min(2.5, round(self.self_realization.adaptive_c_puct + 0.05 * awareness_urgency, 2))
+        realization_report["awareness_urgency"] = round(awareness_urgency, 3)
+        realization_report["ideal_ambition"] = ambition_report
+        realization_report["fear_of_losing"] = fear_report
+
+        # 4. Heightened awareness + ambition gap amplify Success Drive
+        drive_report = self.success_drive.record_outcome(final_outcome, base_simulations)
+        combined_boost = min(2.2, round(self.success_drive.drive_multiplier * ambition_report["drive_boost"] * (1.0 + 0.25 * fear_report["frustration"]), 2))
+        self.success_drive.drive_multiplier = combined_boost
+        drive_report["drive_multiplier"] = combined_boost
+        drive_report["ambition_gap"] = ambition_report["ambition_gap"]
+        drive_report["frustration"] = fear_report["frustration"]
+
+        # 5. Frustration increases study passes on past positions
+        train_epochs = self.fear_of_losing.learning_urgency_epochs(epochs)
         loss = 0.0
         if len(self.memory) >= batch_size:
             self.net.train()
-            for _ in range(epochs):
+            for _ in range(train_epochs):
                 batch = random.sample(self.memory, batch_size)
                 states = torch.tensor(np.array([b[0] for b in batch])).to(self.device)
                 t_pis = torch.tensor(np.array([b[1] for b in batch])).to(self.device)
@@ -196,7 +228,7 @@ class UniversalBrain:
                 total.backward()
                 self.optimizer.step()
                 loss += total.item()
-            loss /= epochs
+            loss /= train_epochs
             torch.save(self.net.state_dict(), self.weights_path)
 
         return loss, realization_report, drive_report
