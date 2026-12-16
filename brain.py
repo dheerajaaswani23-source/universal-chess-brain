@@ -64,12 +64,29 @@ class UniversalBrain:
         if os.path.exists(weights_path):
             self.net.load_state_dict(torch.load(weights_path, map_location=self.device))
 
+    def save_memory(self, memory_path: str = "memory_buffer.pt"):
+        """Saves past game board memories to disk so they survive across sessions."""
+        torch.save(list(self.memory), memory_path)
+
+    def load_memory(self, memory_path: str = "memory_buffer.pt") -> int:
+        """Loads saved game memories back into the brain when starting a session."""
+        if os.path.exists(memory_path):
+            try:
+                loaded = torch.load(memory_path, map_location="cpu", weights_only=False)
+                self.memory.clear()
+                for item in loaded[-self.memory.maxlen:]:
+                    self.memory.append(item)
+                return len(self.memory)
+            except Exception:
+                return 0
+        return 0
+
     def _shape_combined_value(self, raw_value: float) -> float:
         v = self.fear_of_losing.shape_value(raw_value)
         return self.success_drive.shape_value(v)
 
     @torch.no_grad()
-    def predict(self, env):
+    def predict(self, env, heuristic_eval_fn=None):
         self.net.eval()
         t = torch.tensor(env.get_encoded_state()).unsqueeze(0).to(self.device)
         logits, val = self.net(t)
@@ -84,11 +101,28 @@ class UniversalBrain:
         else:
             probs[valid] = 1.0 / len(valid)
         shaped_probs = self.success_drive.shape_policy_scores(probs, valid)
-        shaped_val = self._shape_combined_value(float(val.item()))
+
+        net_val = float(val.item())
+        if heuristic_eval_fn is not None:
+            heur_val = float(heuristic_eval_fn(env))
+            blended_val = 0.5 * net_val + 0.5 * heur_val
+        else:
+            blended_val = net_val
+
+        shaped_val = self._shape_combined_value(blended_val)
         return shaped_probs, shaped_val
 
-    def think(self, env, base_simulations: int = 60, temperature: float = 0.1, episode_id: int = 0, turn_idx: int = 0, action_label_fn=None):
-        prior_probs, root_eval = self.predict(env)
+    def think(
+        self,
+        env,
+        base_simulations: int = 60,
+        temperature: float = 0.1,
+        episode_id: int = 0,
+        turn_idx: int = 0,
+        action_label_fn=None,
+        heuristic_eval_fn=None,
+    ):
+        prior_probs, root_eval = self.predict(env, heuristic_eval_fn=heuristic_eval_fn)
         c_puct = self.self_realization.adaptive_c_puct + self.fear_of_losing.exploration_boost()
         rec_sims = self.self_realization.recommended_simulations(base_simulations)
         driven_sims = self.success_drive.compute_turn_simulations(rec_sims, root_eval, self.last_root_value)
@@ -123,7 +157,7 @@ class UniversalBrain:
                 path.append(node)
 
             if not done:
-                c_probs, leaf_v = self.predict(sim_env)
+                c_probs, leaf_v = self.predict(sim_env, heuristic_eval_fn=heuristic_eval_fn)
                 for a in sim_env.get_valid_actions():
                     node.children[a] = MCTSNode(prior=float(c_probs[a]))
                 v = leaf_v
@@ -187,13 +221,9 @@ class UniversalBrain:
             self.memory.append((rec["state"], rec["policy_target"], rec["actual_value"]))
             outcome = -outcome
 
-        # 1. Measure gap from Ideal Ambition (100% win standard)
         ambition_report = self.ideal_ambition.record_episode(final_outcome)
-
-        # 2. Update Fear of Losing & Frustration from outcome + ambition gap
         fear_report = self.fear_of_losing.record_outcome(final_outcome, ambition_gap=ambition_report["ambition_gap"])
 
-        # 3. Frustration + Ambition Gap heighten Self-Realization scrutiny & exploration
         realization_report = self.self_realization.observe_episode(episode_records, final_outcome, base_simulations)
         awareness_urgency = min(1.0, ambition_report["awareness_pressure"] * 0.5 + fear_report["awareness_boost"])
         if awareness_urgency > 0.25:
@@ -202,7 +232,6 @@ class UniversalBrain:
         realization_report["ideal_ambition"] = ambition_report
         realization_report["fear_of_losing"] = fear_report
 
-        # 4. Heightened awareness + ambition gap amplify Success Drive
         drive_report = self.success_drive.record_outcome(final_outcome, base_simulations)
         amb_boost = float(ambition_report.get("ambition_drive_boost", ambition_report.get("drive_boost", 1.0)))
         combined_boost = min(2.2, round(self.success_drive.drive_multiplier * amb_boost * (1.0 + 0.25 * fear_report["frustration"]), 2))
@@ -211,7 +240,6 @@ class UniversalBrain:
         drive_report["ambition_gap"] = ambition_report["ambition_gap"]
         drive_report["frustration"] = fear_report["frustration"]
 
-        # 5. Frustration increases study passes on past positions
         train_epochs = self.fear_of_losing.learning_urgency_epochs(epochs)
         loss = 0.0
         if len(self.memory) >= batch_size:
@@ -231,5 +259,6 @@ class UniversalBrain:
                 loss += total.item()
             loss /= train_epochs
             torch.save(self.net.state_dict(), self.weights_path)
+            self.save_memory("memory_buffer.pt")
 
         return loss, realization_report, drive_report
