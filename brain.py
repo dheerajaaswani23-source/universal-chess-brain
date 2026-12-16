@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import random
@@ -11,6 +12,10 @@ from success_drive import SuccessDriveModule
 from self_observatory import SelfObservatoryModule
 from ideal_ambition import IdealAmbitionModule
 from fear_of_losing import FearOfLosingModule
+from iteration_engine import IterationEngine
+from consequence_layer import ConsequenceThinkingLayer
+from connection_layer import ConnectionThinkingLayer
+from opponent_mind_layer import OpponentMindLayer
 
 
 class PolicyValueNet(nn.Module):
@@ -59,17 +64,25 @@ class UniversalBrain:
         self.self_realization = SelfRealizationModule()
         self.success_drive = SuccessDriveModule()
         self.self_observatory = SelfObservatoryModule()
+
+        # Integrated Mind & Reasoning Layers
+        self.iteration_engine = IterationEngine(max_iterations=3, convergence_tol=0.015)
+        self.consequence_layer = ConsequenceThinkingLayer()
+        self.connection_layer = ConnectionThinkingLayer(max_replies=3, max_responses=3)
+        self.opponent_mind = OpponentMindLayer()
+
         self.last_root_value = None
+        self.last_chain_report = None
+        self.last_opponent_report = None
 
         if os.path.exists(weights_path):
             self.net.load_state_dict(torch.load(weights_path, map_location=self.device))
+        self.load_memory("memory_buffer.pt")
 
     def save_memory(self, memory_path: str = "memory_buffer.pt"):
-        """Saves past game board memories to disk so they survive across sessions."""
         torch.save(list(self.memory), memory_path)
 
     def load_memory(self, memory_path: str = "memory_buffer.pt") -> int:
-        """Loads saved game memories back into the brain when starting a session."""
         if os.path.exists(memory_path):
             try:
                 loaded = torch.load(memory_path, map_location="cpu", weights_only=False)
@@ -112,6 +125,54 @@ class UniversalBrain:
         shaped_val = self._shape_combined_value(blended_val)
         return shaped_probs, shaped_val
 
+    def _refine_candidate_with_mind(self, env, valid_actions: list[int], policy_target: np.ndarray, fallback_action: int):
+        """
+        Runs IterationEngine + ConsequenceThinkingLayer + ConnectionThinkingLayer
+        over top candidate moves when a chess board is present.
+        """
+        board = getattr(env, "board", None)
+        if board is None or not hasattr(env, "action_to_move") or not valid_actions:
+            self.last_chain_report = None
+            return fallback_action, None, 1
+
+        top_cands = sorted(valid_actions, key=lambda a: float(policy_target[a]), reverse=True)[:4]
+        conseq_cache = {}
+        chain_cache = {}
+
+        def score_fn(action_id, iteration_idx, prev_score, ctx):
+            move = env.action_to_move(action_id)
+            if action_id not in conseq_cache:
+                conseq_cache[action_id] = self.consequence_layer.analyze_move(board, move)
+            c_score = conseq_cache[action_id]["net_consequence"]
+            prior_p = float(policy_target[action_id])
+
+            if iteration_idx == 1:
+                return 0.55 * prior_p + 0.45 * c_score
+            if action_id not in chain_cache:
+                chain_cache[action_id] = self.connection_layer.trace_chain(board, move)
+            chain_score = chain_cache[action_id]["chain_score"]
+            return 0.5 * prev_score + 0.5 * (0.35 * prior_p + 0.30 * c_score + 0.35 * chain_score)
+
+        refined = self.iteration_engine.refine_scores(top_cands, score_fn)
+        chosen = refined["ranked"][0][0] if refined["ranked"] else fallback_action
+        chosen_move = env.action_to_move(chosen)
+        best_chain = chain_cache.get(chosen) or self.connection_layer.trace_chain(board, chosen_move)
+        best_chain["consequence"] = conseq_cache.get(chosen) or self.consequence_layer.analyze_move(board, chosen_move)
+        best_chain["iterations_run"] = refined["iterations_run"]
+        self.last_chain_report = best_chain
+        return chosen, best_chain, refined["iterations_run"]
+
+    def register_opponent_turn(self, board_before_opp, actual_move, board_after_opp):
+        """
+        Call after the opponent makes a move so OpponentMindLayer explains whether
+        it matched expectations, why not if different, what they plan next, and impact.
+        """
+        if board_before_opp is None or actual_move is None or board_after_opp is None:
+            return None
+        report = self.opponent_mind.observe_opponent_move(board_before_opp, actual_move, board_after_opp)
+        self.last_opponent_report = report
+        return report
+
     def think(
         self,
         env,
@@ -121,6 +182,7 @@ class UniversalBrain:
         turn_idx: int = 0,
         action_label_fn=None,
         heuristic_eval_fn=None,
+        use_mind_layers: bool = True,
     ):
         prior_probs, root_eval = self.predict(env, heuristic_eval_fn=heuristic_eval_fn)
         c_puct = self.self_realization.adaptive_c_puct + self.fear_of_losing.exploration_boost()
@@ -175,7 +237,7 @@ class UniversalBrain:
 
         total_visits = float(counts.sum())
         if temperature is None or temperature <= 1e-3 or total_visits <= 0:
-            chosen = int(np.argmax(counts)) if total_visits > 0 else int(random.choice(valid_actions))
+            mcts_chosen = int(np.argmax(counts)) if total_visits > 0 else int(random.choice(valid_actions))
         else:
             max_c = float(counts.max())
             scaled = np.clip(counts / max(max_c, 1e-12), 0.0, 1.0)
@@ -184,11 +246,18 @@ class UniversalBrain:
             p_sum = float(p.sum())
             if p_sum > 0:
                 p /= p_sum
-                chosen = int(np.random.choice(self.action_size, p=p))
+                mcts_chosen = int(np.random.choice(self.action_size, p=p))
             else:
-                chosen = int(np.argmax(counts))
+                mcts_chosen = int(np.argmax(counts))
 
         policy_target = (counts / max(total_visits, 1.0)).astype(np.float32)
+
+        if use_mind_layers:
+            chosen, _, _ = self._refine_candidate_with_mind(env, valid_actions, policy_target, mcts_chosen)
+        else:
+            chosen = mcts_chosen
+            self.last_chain_report = None
+
         confidence = float(-root.q_value)
         if not math.isfinite(confidence):
             confidence = 0.0
@@ -197,6 +266,10 @@ class UniversalBrain:
         realization_snap = self.self_realization.summary(base_simulations)
         realization_snap["ideal_ambition"] = self.ideal_ambition.summary()
         realization_snap["fear_of_losing"] = self.fear_of_losing.summary()
+        if self.last_chain_report:
+            realization_snap["connection_chain"] = self.last_chain_report
+        if self.last_opponent_report:
+            realization_snap["opponent_mind"] = self.last_opponent_report
 
         label = action_label_fn(chosen) if action_label_fn else None
         self.self_observatory.record_turn(
@@ -213,8 +286,15 @@ class UniversalBrain:
         )
         return chosen, policy_target, confidence
 
+    def after_my_move(self, env):
+        """Updates OpponentMindLayer expectation right after our move is applied to `env`."""
+        board = getattr(env, "board", None)
+        if board is not None and not board.is_game_over(claim_draw=True):
+            self.opponent_mind.set_expectation(board)
+
     def self_modify(self, episode_records: list[dict], final_outcome: float, base_simulations: int = 60, batch_size: int = 32, epochs: int = 3):
         self.self_observatory.reset_episode()
+        self.opponent_mind.expected_move_uci = None
         outcome = float(final_outcome)
         for rec in reversed(episode_records):
             rec["actual_value"] = self._shape_combined_value(outcome)
@@ -231,6 +311,10 @@ class UniversalBrain:
         realization_report["awareness_urgency"] = round(awareness_urgency, 3)
         realization_report["ideal_ambition"] = ambition_report
         realization_report["fear_of_losing"] = fear_report
+        if self.last_chain_report:
+            realization_report["connection_chain"] = self.last_chain_report
+        if self.last_opponent_report:
+            realization_report["opponent_mind"] = self.last_opponent_report
 
         drive_report = self.success_drive.record_outcome(final_outcome, base_simulations)
         amb_boost = float(ambition_report.get("ambition_drive_boost", ambition_report.get("drive_boost", 1.0)))
@@ -260,5 +344,15 @@ class UniversalBrain:
             loss /= train_epochs
             torch.save(self.net.state_dict(), self.weights_path)
             self.save_memory("memory_buffer.pt")
+
+        with open("mind_layer_snapshot.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "last_chain_report": self.last_chain_report,
+                    "last_opponent_report": self.last_opponent_report,
+                },
+                f,
+                indent=2,
+            )
 
         return loss, realization_report, drive_report
