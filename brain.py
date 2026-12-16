@@ -203,8 +203,9 @@ class UniversalBrain:
         realization_report["fear_of_losing"] = fear_report
 
         # 4. Heightened awareness + ambition gap amplify Success Drive
+        drive_report = self.success_drive.record_outcome(final_outcome, base_simulations)
         amb_boost = float(ambition_report.get("ambition_drive_boost", ambition_report.get("drive_boost", 1.0)))
-combined_boost = min(2.2, round(self.success_drive.drive_multiplier * amb_boost * (1.0 + 0.25 * fear_report["frustration"]), 2))
+        combined_boost = min(2.2, round(self.success_drive.drive_multiplier * amb_boost * (1.0 + 0.25 * fear_report["frustration"]), 2))
         self.success_drive.drive_multiplier = combined_boost
         drive_report["drive_multiplier"] = combined_boost
         drive_report["ambition_gap"] = ambition_report["ambition_gap"]
