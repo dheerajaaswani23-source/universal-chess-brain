@@ -49,11 +49,6 @@ class CausalComparativeMemory:
         self.our_win_patterns: dict[str, dict] = {}
         self.load()
 
-    @staticmethod
-    def board_key(fen: str) -> str:
-        parts = fen.split(" ")
-        return " ".join(parts[:2]) if len(parts) >= 2 else fen
-
     def load(self):
         if os.path.exists(self.path):
             try:
