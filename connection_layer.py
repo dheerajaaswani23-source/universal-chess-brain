@@ -1,19 +1,20 @@
 import chess
+from chess_knowledge import evaluate_board_knowledge
 from winning_intent import WinningIntentLayer
 
 
 class FiveLayerConnectionEngine:
     """
-    Traces 3 distinct candidate moves across a 5-step back-to-back sequence:
-      Layer 1: My Move (scored with WinningIntentLayer: targets, aspiration, anti-drift)
+    Traces candidate moves across a 5-step back-to-back sequence:
+      Layer 1: My Move (with WinningIntentLayer)
       Layer 2: Opponent Reply
       Layer 3: My Counter-Move
       Layer 4: Opponent Follow-Up
       Layer 5: My Final Response
     """
 
-    def __init__(self, branch_width: int = 2):
-        self.branch_width = max(1, int(branch_width))
+    def __init__(self, branch_width: int = 3):
+        self.branch_width = max(2, int(branch_width))
         self.intent_layer = WinningIntentLayer()
 
     def _outcome_score_for_color(self, board: chess.Board, my_color: chess.Color) -> float | None:
@@ -29,37 +30,25 @@ class FiveLayerConnectionEngine:
         term = self._outcome_score_for_color(board, my_color)
         if term is not None:
             return term
-
-        enemy = not my_color
-        piece_vals = {
-            chess.PAWN: 1.0,
-            chess.KNIGHT: 3.1,
-            chess.BISHOP: 3.3,
-            chess.ROOK: 5.0,
-            chess.QUEEN: 9.0,
-            chess.KING: 0.0,
-        }
-        mat_diff = 0.0
-        for p in board.piece_map().values():
-            v = piece_vals.get(p.piece_type, 0.0)
-            mat_diff += v if p.color == my_color else -v
-
-        # Check pressure on enemy king ring at the end of the 5-step sequence
-        enemy_king_sq = board.king(enemy)
-        king_pressure = 0.0
-        if enemy_king_sq is not None:
-            ring = chess.SquareSet(chess.BB_KING_ATTACKS[enemy_king_sq])
-            king_pressure = 0.03 * sum(1 for sq in ring if board.is_attacked_by(my_color, sq))
-
-        return max(-0.95, min(0.95, 0.08 * mat_diff + king_pressure))
+        return evaluate_board_knowledge(board, my_color)
 
     def _sample_moves(self, board: chess.Board, limit: int) -> list[chess.Move]:
         moves = list(board.legal_moves)
         if not moves:
             return []
+        mates = [m for m in moves if board.gives_check(m) and self._is_mate_after(board, m)]
+        if mates:
+            return mates[:limit]
         tactical = [m for m in moves if board.is_capture(m) or board.gives_check(m)]
         quiet = [m for m in moves if m not in tactical]
         return (tactical + quiet)[:limit]
+
+    def _is_mate_after(self, board: chess.Board, move: chess.Move) -> bool:
+        board.push(move)
+        try:
+            return board.is_checkmate()
+        finally:
+            board.pop()
 
     def trace_five_layers(self, board: chess.Board, my_move_1: chess.Move) -> dict:
         my_color = board.turn
@@ -145,7 +134,11 @@ class FiveLayerConnectionEngine:
                                                     if m3_val > best_m3_val:
                                                         best_m3_val = m3_val
                                                         cur_m3_cand = my3.uci()
-                                                step5_val = best_m3_val if best_m3_val > -900 else self._evaluate_leaf(board, my_color)
+                                                step5_val = (
+                                                    best_m3_val
+                                                    if best_m3_val > -900
+                                                    else self._evaluate_leaf(board, my_color)
+                                                )
                                         finally:
                                             board.pop()
 
@@ -154,7 +147,11 @@ class FiveLayerConnectionEngine:
                                             cur_o2 = opp2.uci()
                                             cur_m3 = cur_m3_cand
 
-                                    seq_val = worst_for_me_after_o2 if worst_for_me_after_o2 < 900 else self._evaluate_leaf(board, my_color)
+                                    seq_val = (
+                                        worst_for_me_after_o2
+                                        if worst_for_me_after_o2 < 900
+                                        else self._evaluate_leaf(board, my_color)
+                                    )
                             finally:
                                 board.pop()
 
@@ -162,7 +159,11 @@ class FiveLayerConnectionEngine:
                                 best_branch_for_my2 = seq_val
                                 m2_uci, o2_uci, m3_uci = my2.uci(), cur_o2, cur_m3
 
-                        val_after_step = best_branch_for_my2 if best_branch_for_my2 > -900 else self._evaluate_leaf(board, my_color)
+                        val_after_step = (
+                            best_branch_for_my2
+                            if best_branch_for_my2 > -900
+                            else self._evaluate_leaf(board, my_color)
+                        )
                 finally:
                     board.pop()
 
@@ -174,8 +175,7 @@ class FiveLayerConnectionEngine:
                     best_my3 = m3_uci
 
             rollout_score = worst_case_score if worst_case_score < 900 else 0.0
-            # Blend 5-layer lookahead result with winning intent (targets, aspiration, anti-drift)
-            combined_score = max(-1.0, min(1.0, 0.55 * rollout_score + 0.45 * intent_info["intent_score"]))
+            combined_score = max(-1.0, min(1.0, 0.65 * rollout_score + 0.35 * intent_info["intent_score"]))
             path_parts = [p for p in [my_move_1.uci(), best_opp1, best_my2, best_opp2, best_my3] if p]
 
             return {
