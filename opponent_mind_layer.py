@@ -1,5 +1,5 @@
 import chess
-from consequence_layer import ConsequenceThinkingLayer
+from consequence_layer import ConsequenceThinkingLayer, PIECE_WEIGHTS
 
 
 class OpponentMindLayer:
@@ -80,7 +80,7 @@ class OpponentMindLayer:
                 planned_moves.append(f"{pm.uci()} ({tag})")
 
         # 3. How does this affect our game?
-        our_color = not board_after_opp.turn if not board_after_opp.is_game_over(claim_draw=True) else chess.WHITE
+        our_color = not board_before_opp.turn
         threat_impact = 0.0
         hanging_ours = []
         for sq, piece in board_after_opp.piece_map().items():
@@ -103,6 +103,7 @@ class OpponentMindLayer:
 
         # Clear expectation for next cycle
         self.expected_move_uci = None
+        self.expected_reason = ""
 
         return {
             "expected_move": expected_uci,
