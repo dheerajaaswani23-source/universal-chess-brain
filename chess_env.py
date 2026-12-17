@@ -25,7 +25,7 @@ class ChessEnv(BaseEnvironment):
         return 4096
 
     def clone(self):
-        return ChessEnv(self.board.copy(stack=False))
+        return ChessEnv(self.board.copy(stack=True))
 
     def get_encoded_state(self) -> np.ndarray:
         state = np.zeros((14, 8, 8), dtype=np.float32)
