@@ -99,14 +99,12 @@ class UniversalBrain:
         self.last_personality = None
         self.last_executive_state = None
         self.last_reflection = None
-        self.recent_fens: deque[str] = deque(maxlen=12)
 
         if os.path.exists(self.weights_path):
             self.net.load_state_dict(torch.load(self.weights_path, map_location=self.device))
         self.load_memory(self.memory_path)
 
     def reset_game_context(self):
-        self.recent_fens.clear()
         self.last_cold_eval = 0.0
         self.last_executive_state = None
         self.opponent_mind.expected_move_uci = None
@@ -198,8 +196,9 @@ class UniversalBrain:
     def _repetition_penalty(self, board: chess.Board, move: chess.Move) -> float:
         board.push(move)
         try:
-            key = " ".join(board.fen().split(" ")[:2])
-            return -0.22 * sum(1 for k in self.recent_fens if k == key)
+            if board.is_repetition(2) or board.is_stalemate():
+                return -0.5
+            return 0.0
         finally:
             board.pop()
 
@@ -374,9 +373,6 @@ class UniversalBrain:
         if not use_five_layer_chain:
             self.last_5layer_decision = None
 
-        if board is not None:
-            self.recent_fens.append(fen_key)
-
         confidence = float(-root.q_value) if math.isfinite(float(-root.q_value)) else 0.0
         self.last_root_value = confidence
 
@@ -440,7 +436,6 @@ class UniversalBrain:
         for rec in reversed(episode_records):
             rec["actual_value"] = outcome
             self.memory.append((rec["state"], rec["policy_target"], rec["actual_value"]))
-            outcome = -outcome
 
         if self.strategy_memory is not None and (my_history or opp_history):
             self.strategy_memory.learn_from_completed_game(my_history or [], opp_history or [], final_outcome)
