@@ -21,6 +21,11 @@ from opponent_mind_layer import OpponentMindLayer
 from personality_core import BrainPersonalityCore
 from chess_knowledge import evaluate_board_knowledge
 
+try:
+    from strategy_memory import StrategyMemoryLayer
+except ImportError:
+    StrategyMemoryLayer = None
+
 
 class PolicyValueNet(nn.Module):
     def __init__(self, state_shape: tuple, action_size: int):
@@ -72,32 +77,39 @@ class UniversalBrain:
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=lr, weight_decay=1e-4)
         self.memory = deque(maxlen=20000)
 
-        # Emotional, drive & self-awareness modules
         self.ideal_ambition = IdealAmbitionModule()
         self.fear_of_losing = FearOfLosingModule()
         self.self_realization = SelfRealizationModule()
         self.success_drive = SuccessDriveModule()
         self.self_observatory = SelfObservatoryModule()
 
-        # Deep reasoning, opponent mind & personality layers
         self.iteration_engine = IterationEngine(max_iterations=3, convergence_tol=0.015)
         self.consequence_layer = ConsequenceThinkingLayer()
-        self.five_layer_engine = FiveLayerConnectionEngine(branch_width=2)
+        self.five_layer_engine = FiveLayerConnectionEngine(branch_width=3)
         self.opponent_mind = OpponentMindLayer()
         self.personality_core = BrainPersonalityCore()
+        self.strategy_memory = StrategyMemoryLayer() if StrategyMemoryLayer is not None else None
 
         self.last_root_value = None
         self.last_5layer_decision = None
         self.last_opponent_report = None
         self.last_personality = None
         self.last_reflection = None
+        self.recent_fens: deque[str] = deque(maxlen=12)
 
         if os.path.exists(self.weights_path):
             self.net.load_state_dict(torch.load(self.weights_path, map_location=self.device))
         self.load_memory(self.memory_path)
 
+    def reset_game_context(self):
+        self.recent_fens.clear()
+        self.opponent_mind.expected_move_uci = None
+        self.opponent_mind.expected_reason = ""
+
     def save_memory(self, memory_path: str | None = None):
         torch.save(list(self.memory), memory_path or self.memory_path)
+        if self.strategy_memory is not None:
+            self.strategy_memory.save()
 
     def load_memory(self, memory_path: str | None = None) -> int:
         target = memory_path or self.memory_path
@@ -139,17 +151,43 @@ class UniversalBrain:
         board = getattr(env, "board", None)
         if board is not None:
             know_val = float(evaluate_board_knowledge(board, board.turn))
-            blended_val = 0.65 * net_val + 0.35 * know_val
+            blended_val = 0.55 * net_val + 0.45 * know_val
         else:
             blended_val = net_val
 
         shaped_val = self._shape_combined_value(blended_val)
         return shaped_probs, shaped_val
 
+    def _find_immediate_mate(self, env, valid_actions: list[int]) -> int | None:
+        board = getattr(env, "board", None)
+        if board is None or not hasattr(env, "action_to_move"):
+            return None
+        for act in valid_actions:
+            mv = env.action_to_move(act)
+            if board.gives_check(mv):
+                board.push(mv)
+                try:
+                    if board.is_checkmate():
+                        return act
+                finally:
+                    board.pop()
+        return None
+
     def _pick_three_distinct_moves(self, env, policy_target: np.ndarray, valid_actions: list[int]) -> list[chess.Move]:
+        board = getattr(env, "board", None)
         ranked = sorted(valid_actions, key=lambda a: float(policy_target[a]), reverse=True)
         moves = []
         seen = set()
+
+        # Include at least one tactical move (capture/check) if available among top moves
+        if board is not None and hasattr(env, "action_to_move"):
+            for act in ranked[:10]:
+                mv = env.action_to_move(act)
+                if (board.is_capture(mv) or board.gives_check(mv)) and mv.uci() not in seen:
+                    seen.add(mv.uci())
+                    moves.append(mv)
+                    break
+
         for act in ranked:
             mv = env.action_to_move(act)
             if mv.uci() not in seen:
@@ -159,11 +197,40 @@ class UniversalBrain:
                 break
         return moves
 
+    def _repetition_penalty(self, board: chess.Board, move: chess.Move) -> float:
+        board.push(move)
+        try:
+            key = " ".join(board.fen().split(" ")[:2])
+            repeat_count = sum(1 for k in self.recent_fens if k == key)
+            return -0.22 * repeat_count
+        finally:
+            board.pop()
+
     def _refine_with_layers(self, env, policy_target: np.ndarray, valid_actions: list[int], fallback_action: int):
         board = getattr(env, "board", None)
         if board is None or not hasattr(env, "action_to_move") or not hasattr(env, "move_to_action"):
             self.last_5layer_decision = None
             return fallback_action
+
+        mate_act = self._find_immediate_mate(env, valid_actions)
+        if mate_act is not None:
+            mv = env.action_to_move(mate_act)
+            self.last_5layer_decision = {
+                "winner": {
+                    "my_move_1": mv.uci(),
+                    "opp_reply_1": "MATE",
+                    "my_counter_2": None,
+                    "opp_reply_2": None,
+                    "my_final_3": None,
+                    "chain_path": f"{mv.uci()} -> # (Checkmate)",
+                    "score": 1.0,
+                    "intent_stage": "FINISH",
+                    "intent_reason": "immediate checkmate",
+                    "iterations_run": 1,
+                },
+                "possibilities": [],
+            }
+            return int(mate_act)
 
         three_moves = self._pick_three_distinct_moves(env, policy_target, valid_actions)
         if not three_moves:
@@ -175,9 +242,20 @@ class UniversalBrain:
             mv.uci(): self.consequence_layer.analyze_move(board, mv)["net_consequence"]
             for mv in three_moves
         }
+        rep_map = {mv.uci(): self._repetition_penalty(board, mv) for mv in three_moves}
+        strat_map = {
+            mv.uci(): (self.strategy_memory.score_move_from_memory(board, mv.uci()) if self.strategy_memory else 0.0)
+            for mv in three_moves
+        }
 
         def iter_score(chain_item, step_idx, prev_score, ctx):
-            base = float(chain_item["score"]) + 0.25 * conseq_map.get(chain_item["my_move_1"], 0.0)
+            uci = chain_item["my_move_1"]
+            base = (
+                float(chain_item["score"])
+                + 0.25 * conseq_map.get(uci, 0.0)
+                + rep_map.get(uci, 0.0)
+                + strat_map.get(uci, 0.0)
+            )
             if step_idx == 1:
                 return base
             return 0.5 * prev_score + 0.5 * base
@@ -193,6 +271,7 @@ class UniversalBrain:
         )
         winner_uci = refined["ranked"][0][0] if refined["ranked"] else decision["winner"]["my_move_1"]
         winner = next((c for c in decision["possibilities"] if c["my_move_1"] == winner_uci), decision["winner"])
+        winner["score"] = round(float(refined["ranked"][0][1]), 4) if refined["ranked"] else winner["score"]
         winner["iterations_run"] = refined["iterations_run"]
         decision["winner"] = winner
         self.last_5layer_decision = decision
@@ -201,7 +280,7 @@ class UniversalBrain:
     def think(
         self,
         env,
-        base_simulations: int = 20,
+        base_simulations: int = 24,
         temperature: float = 0.1,
         episode_id: int = 0,
         turn_idx: int = 0,
@@ -209,10 +288,14 @@ class UniversalBrain:
         use_five_layer_chain: bool = True,
     ):
         prior_probs, root_eval = self.predict(env)
+        board = getattr(env, "board", None)
+        is_sharp = bool(board is not None and (board.is_check() or any(board.is_capture(m) for m in board.legal_moves)))
+        sharp_mult = 1.4 if is_sharp else 1.0
+
         c_puct = self.self_realization.adaptive_c_puct + self.fear_of_losing.exploration_boost()
         rec_sims = self.self_realization.recommended_simulations(base_simulations)
         driven_sims = self.success_drive.compute_turn_simulations(rec_sims, root_eval, self.last_root_value)
-        sims = max(16, int(round(driven_sims * self.fear_of_losing.simulation_boost())))
+        sims = max(20, min(90, int(round(driven_sims * self.fear_of_losing.simulation_boost() * sharp_mult))))
 
         valid_actions = env.get_valid_actions()
         root = MCTSNode(prior=1.0)
@@ -282,12 +365,14 @@ class UniversalBrain:
             chosen = mcts_chosen
             self.last_5layer_decision = None
 
+        if board is not None:
+            self.recent_fens.append(" ".join(board.fen().split(" ")[:2]))
+
         confidence = float(-root.q_value)
         if not math.isfinite(confidence):
             confidence = 0.0
         self.last_root_value = confidence
 
-        board = getattr(env, "board", None)
         winner = self.last_5layer_decision.get("winner") if self.last_5layer_decision else None
         if board is not None:
             self.last_personality = self.personality_core.build_turn_personality(self, board, winner)
@@ -333,9 +418,11 @@ class UniversalBrain:
         self,
         episode_records: list[dict],
         final_outcome: float,
-        base_simulations: int = 20,
+        base_simulations: int = 24,
         batch_size: int = 32,
         epochs: int = 3,
+        my_history: list[tuple[str, str]] | None = None,
+        opp_history: list[tuple[str, str]] | None = None,
     ):
         self.self_observatory.reset_episode()
         self.opponent_mind.expected_move_uci = None
@@ -345,6 +432,9 @@ class UniversalBrain:
             rec["actual_value"] = self._shape_combined_value(outcome)
             self.memory.append((rec["state"], rec["policy_target"], rec["actual_value"]))
             outcome = -outcome
+
+        if self.strategy_memory is not None and (my_history or opp_history):
+            self.strategy_memory.learn_from_completed_game(my_history or [], opp_history or [], final_outcome)
 
         ambition_report = self.ideal_ambition.record_episode(final_outcome)
         fear_report = self.fear_of_losing.record_outcome(final_outcome, ambition_gap=ambition_report["ambition_gap"])
