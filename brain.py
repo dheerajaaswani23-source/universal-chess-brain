@@ -20,6 +20,7 @@ from connection_layer import FiveLayerConnectionEngine
 from opponent_mind_layer import OpponentMindLayer
 from personality_core import BrainPersonalityCore
 from chess_knowledge import evaluate_board_knowledge
+from executive_mind import HotColdExecutiveReferee
 
 try:
     from strategy_memory import StrategyMemoryLayer
@@ -88,12 +89,15 @@ class UniversalBrain:
         self.five_layer_engine = FiveLayerConnectionEngine(branch_width=3)
         self.opponent_mind = OpponentMindLayer()
         self.personality_core = BrainPersonalityCore()
+        self.executive_referee = HotColdExecutiveReferee(memory_path="causal_strategy_memory.json")
         self.strategy_memory = StrategyMemoryLayer() if StrategyMemoryLayer is not None else None
 
         self.last_root_value = None
+        self.last_cold_eval = 0.0
         self.last_5layer_decision = None
         self.last_opponent_report = None
         self.last_personality = None
+        self.last_executive_state = None
         self.last_reflection = None
         self.recent_fens: deque[str] = deque(maxlen=12)
 
@@ -103,6 +107,8 @@ class UniversalBrain:
 
     def reset_game_context(self):
         self.recent_fens.clear()
+        self.last_cold_eval = 0.0
+        self.last_executive_state = None
         self.opponent_mind.expected_move_uci = None
         self.opponent_mind.expected_reason = ""
 
@@ -110,6 +116,8 @@ class UniversalBrain:
         torch.save(list(self.memory), memory_path or self.memory_path)
         if self.strategy_memory is not None:
             self.strategy_memory.save()
+        if self.executive_referee is not None:
+            self.executive_referee.memory.save()
 
     def load_memory(self, memory_path: str | None = None) -> int:
         target = memory_path or self.memory_path
@@ -124,12 +132,9 @@ class UniversalBrain:
                 return 0
         return 0
 
-    def _shape_combined_value(self, raw_value: float) -> float:
-        v = self.fear_of_losing.shape_value(raw_value)
-        return self.success_drive.shape_value(v)
-
     @torch.no_grad()
-    def predict(self, env):
+    def predict_cold(self, env):
+        """Cold system prediction: objective board knowledge + policy network without hot warping."""
         self.net.eval()
         t = torch.tensor(env.get_encoded_state()).unsqueeze(0).to(self.device)
         logits, val = self.net(t)
@@ -146,17 +151,14 @@ class UniversalBrain:
         else:
             probs[valid] = 1.0 / len(valid)
 
-        shaped_probs = self.success_drive.shape_policy_scores(probs, valid)
         net_val = float(val.item())
         board = getattr(env, "board", None)
         if board is not None:
             know_val = float(evaluate_board_knowledge(board, board.turn))
-            blended_val = 0.55 * net_val + 0.45 * know_val
+            cold_val = max(-1.0, min(1.0, 0.50 * net_val + 0.50 * know_val))
         else:
-            blended_val = net_val
-
-        shaped_val = self._shape_combined_value(blended_val)
-        return shaped_probs, shaped_val
+            cold_val = max(-1.0, min(1.0, net_val))
+        return probs, cold_val
 
     def _find_immediate_mate(self, env, valid_actions: list[int]) -> int | None:
         board = getattr(env, "board", None)
@@ -179,7 +181,6 @@ class UniversalBrain:
         moves = []
         seen = set()
 
-        # Include at least one tactical move (capture/check) if available among top moves
         if board is not None and hasattr(env, "action_to_move"):
             for act in ranked[:10]:
                 mv = env.action_to_move(act)
@@ -206,7 +207,24 @@ class UniversalBrain:
         finally:
             board.pop()
 
-    def _refine_with_layers(self, env, policy_target: np.ndarray, valid_actions: list[int], fallback_action: int):
+    def _comparative_move_adjustment(self, uci: str, exec_state: dict) -> float:
+        avoid = exec_state.get("avoid_moves", {})
+        replicate = exec_state.get("replicate_moves", {})
+        adj = 0.0
+        if uci in replicate:
+            adj += min(0.25, 0.08 * replicate[uci])
+        if uci in avoid:
+            adj -= min(0.28, 0.10 * avoid[uci])
+        return adj
+
+    def _refine_with_layers(
+        self,
+        env,
+        policy_target: np.ndarray,
+        valid_actions: list[int],
+        fallback_action: int,
+        exec_state: dict,
+    ):
         board = getattr(env, "board", None)
         if board is None or not hasattr(env, "action_to_move") or not hasattr(env, "move_to_action"):
             self.last_5layer_decision = None
@@ -247,15 +265,14 @@ class UniversalBrain:
             mv.uci(): (self.strategy_memory.score_move_from_memory(board, mv.uci()) if self.strategy_memory else 0.0)
             for mv in three_moves
         }
+        priority_w = float(exec_state.get("priority_bias_weight", 0.25))
 
         def iter_score(chain_item, step_idx, prev_score, ctx):
             uci = chain_item["my_move_1"]
-            base = (
-                float(chain_item["score"])
-                + 0.25 * conseq_map.get(uci, 0.0)
-                + rep_map.get(uci, 0.0)
-                + strat_map.get(uci, 0.0)
-            )
+            cold_chain = float(chain_item["score"])
+            hot_priority = priority_w * (0.25 * conseq_map.get(uci, 0.0) + strat_map.get(uci, 0.0))
+            comp_adj = self._comparative_move_adjustment(uci, exec_state)
+            base = cold_chain + hot_priority + comp_adj + rep_map.get(uci, 0.0)
             if step_idx == 1:
                 return base
             return 0.5 * prev_score + 0.5 * base
@@ -287,15 +304,32 @@ class UniversalBrain:
         action_label_fn=None,
         use_five_layer_chain: bool = True,
     ):
-        prior_probs, root_eval = self.predict(env)
+        prior_probs, cold_eval = self.predict_cold(env)
+        self.last_cold_eval = cold_eval
+
         board = getattr(env, "board", None)
+        fen_key = " ".join(board.fen().split(" ")[:2]) if board is not None else ""
+
+        ambition_snap = self.ideal_ambition.summary()
+        fear_snap = self.fear_of_losing.summary()
+        drive_snap = self.success_drive.summary(base_simulations)
+        realization_snap = self.self_realization.summary(base_simulations)
+
+        exec_state = self.executive_referee.referee_turn(
+            ambition_summary=ambition_snap,
+            fear_summary=fear_snap,
+            drive_summary=drive_snap,
+            realization_summary=realization_snap,
+            fen_key=fen_key,
+        )
+        self.last_executive_state = exec_state
+
         is_sharp = bool(board is not None and (board.is_check() or any(board.is_capture(m) for m in board.legal_moves)))
         sharp_mult = 1.4 if is_sharp else 1.0
-
-        c_puct = self.self_realization.adaptive_c_puct + self.fear_of_losing.exploration_boost()
-        rec_sims = self.self_realization.recommended_simulations(base_simulations)
-        driven_sims = self.success_drive.compute_turn_simulations(rec_sims, root_eval, self.last_root_value)
-        sims = max(20, min(90, int(round(driven_sims * self.fear_of_losing.simulation_boost() * sharp_mult))))
+        # Hot modules modulate search budget & exploration without warping cold Q-values
+        hot_sim_mult = 1.0 + 0.15 * float(exec_state.get("priority_bias_weight", 0.25))
+        c_puct = self.self_realization.adaptive_c_puct + float(exec_state.get("exploration_bonus", 0.05))
+        sims = max(20, min(90, int(round(base_simulations * sharp_mult * hot_sim_mult))))
 
         valid_actions = env.get_valid_actions()
         root = MCTSNode(prior=1.0)
@@ -326,12 +360,12 @@ class UniversalBrain:
                 path.append(node)
 
             if not done:
-                c_probs, leaf_v = self.predict(sim_env)
+                c_probs, leaf_v = self.predict_cold(sim_env)
                 for a in sim_env.get_valid_actions():
                     node.children[a] = MCTSNode(prior=float(c_probs[a]))
                 v = leaf_v
             else:
-                v = self._shape_combined_value(-reward)
+                v = float(-reward)
 
             for n in reversed(path):
                 n.visits += 1
@@ -360,13 +394,13 @@ class UniversalBrain:
         policy_target = (counts / max(total_visits, 1.0)).astype(np.float32)
 
         if use_five_layer_chain:
-            chosen = self._refine_with_layers(env, policy_target, valid_actions, mcts_chosen)
+            chosen = self._refine_with_layers(env, policy_target, valid_actions, mcts_chosen, exec_state)
         else:
             chosen = mcts_chosen
             self.last_5layer_decision = None
 
         if board is not None:
-            self.recent_fens.append(" ".join(board.fen().split(" ")[:2]))
+            self.recent_fens.append(fen_key)
 
         confidence = float(-root.q_value)
         if not math.isfinite(confidence):
@@ -377,9 +411,9 @@ class UniversalBrain:
         if board is not None:
             self.last_personality = self.personality_core.build_turn_personality(self, board, winner)
 
-        realization_snap = self.self_realization.summary(base_simulations)
-        realization_snap["ideal_ambition"] = self.ideal_ambition.summary()
-        realization_snap["fear_of_losing"] = self.fear_of_losing.summary()
+        realization_snap["ideal_ambition"] = ambition_snap
+        realization_snap["fear_of_losing"] = fear_snap
+        realization_snap["executive_referee"] = exec_state
         if winner:
             realization_snap["five_layer_winner"] = winner
         if self.last_opponent_report:
@@ -397,7 +431,7 @@ class UniversalBrain:
             value_estimate=confidence,
             simulations_used=sims,
             realization_state=realization_snap,
-            drive_state=self.success_drive.summary(base_simulations),
+            drive_state=drive_snap,
             action_label=label,
         )
         return chosen, policy_target, confidence
@@ -423,18 +457,29 @@ class UniversalBrain:
         epochs: int = 3,
         my_history: list[tuple[str, str]] | None = None,
         opp_history: list[tuple[str, str]] | None = None,
+        my_trace: list[dict] | None = None,
+        opp_trace: list[dict] | None = None,
+        episode_id: int = 0,
     ):
         self.self_observatory.reset_episode()
         self.opponent_mind.expected_move_uci = None
         outcome = float(final_outcome)
 
         for rec in reversed(episode_records):
-            rec["actual_value"] = self._shape_combined_value(outcome)
+            rec["actual_value"] = outcome
             self.memory.append((rec["state"], rec["policy_target"], rec["actual_value"]))
             outcome = -outcome
 
         if self.strategy_memory is not None and (my_history or opp_history):
             self.strategy_memory.learn_from_completed_game(my_history or [], opp_history or [], final_outcome)
+
+        if self.executive_referee is not None and (my_trace or opp_trace):
+            self.executive_referee.memory.record_episode(
+                episode_id=episode_id,
+                final_outcome=final_outcome,
+                my_trace=my_trace or [],
+                opp_trace=opp_trace or [],
+            )
 
         ambition_report = self.ideal_ambition.record_episode(final_outcome)
         fear_report = self.fear_of_losing.record_outcome(final_outcome, ambition_gap=ambition_report["ambition_gap"])
@@ -468,6 +513,8 @@ class UniversalBrain:
         self.last_reflection = self.personality_core.reflect_after_game(final_outcome, len(episode_records), pers_snap)
         realization_report["personality"] = pers_snap
         realization_report["reflection"] = self.last_reflection
+        if self.last_executive_state:
+            realization_report["executive_referee"] = self.last_executive_state
 
         train_epochs = self.fear_of_losing.learning_urgency_epochs(epochs)
         loss = 0.0
@@ -499,6 +546,7 @@ class UniversalBrain:
                     "last_5layer_decision": self.last_5layer_decision,
                     "last_opponent_report": self.last_opponent_report,
                     "last_personality": self.last_personality,
+                    "last_executive_state": self.last_executive_state,
                     "last_reflection": self.last_reflection,
                 },
                 f,
