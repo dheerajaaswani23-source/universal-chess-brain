@@ -5,60 +5,42 @@ import chess
 
 
 class GapAndPatternAnalyzer:
-    """
-    Detects strategic gaps on the board and extracts patterns from
-    both our wins/losses and the opponent's wins/losses/gaps.
-    """
-
     @staticmethod
     def detect_board_gaps(board: chess.Board, my_color: chess.Color) -> dict:
         enemy = not my_color
         gaps = []
-
-        # 1. Check enemy king safety / exposed squares
         ek_sq = board.king(enemy)
         if ek_sq is not None:
             ring = list(chess.SquareSet(chess.BB_KING_ATTACKS[ek_sq]))
-            undefended_ring = [
+            soft = [
                 chess.square_name(sq)
                 for sq in ring
                 if not board.is_attacked_by(enemy, sq) and board.is_attacked_by(my_color, sq)
             ]
-            if undefended_ring:
-                gaps.append(f"enemy_king_soft_squares:{','.join(undefended_ring[:3])}")
+            if soft:
+                gaps.append(f"enemy_king_soft:{','.join(soft[:3])}")
 
-        # 2. Check undefended or over-attacked enemy pieces
         for sq, piece in board.piece_map().items():
             if piece.color == enemy and piece.piece_type != chess.KING:
-                att = len(board.attackers(my_color, sq))
-                defn = len(board.attackers(enemy, sq))
-                if att > defn:
+                if len(board.attackers(my_color, sq)) > len(board.attackers(enemy, sq)):
                     gaps.append(f"target_gap:{chess.square_name(sq)}")
 
-        # 3. Check if our own pieces are hanging (strategic vulnerability)
-        my_vulnerabilities = []
-        for sq, piece in board.piece_map().items():
-            if piece.color == my_color and piece.piece_type != chess.KING:
-                att = len(board.attackers(enemy, sq))
-                defn = len(board.attackers(my_color, sq))
-                if att > defn:
-                    my_vulnerabilities.append(chess.square_name(sq))
-
+        vulns = [
+            chess.square_name(sq)
+            for sq, piece in board.piece_map().items()
+            if piece.color == my_color
+            and piece.piece_type != chess.KING
+            and len(board.attackers(enemy, sq)) > len(board.attackers(my_color, sq))
+        ]
         return {
             "gaps": gaps[:5],
-            "my_vulnerabilities": my_vulnerabilities[:5],
+            "my_vulnerabilities": vulns[:5],
             "has_attack_gap": len(gaps) > 0,
-            "has_vulnerability": len(my_vulnerabilities) > 0,
+            "has_vulnerability": len(vulns) > 0,
         }
 
 
 class CausalComparativeMemory:
-    """
-    Stores:
-      1) Causal mistake chains: decision sequence + emotional state + cold drop leading to trouble/loss.
-      2) Opponent & self patterns across wins, losses, and exposed gaps.
-    """
-
     def __init__(self, path: str = "causal_strategy_memory.json"):
         self.path = path
         self.causal_mistakes: list[dict] = []
@@ -89,7 +71,6 @@ class CausalComparativeMemory:
             if len(store) > 4000:
                 for k in list(store.keys())[:800]:
                     del store[k]
-
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(
                 {
@@ -101,53 +82,34 @@ class CausalComparativeMemory:
                 f,
             )
 
-    def record_episode(
-        self,
-        episode_id: int,
-        final_outcome: float,
-        my_trace: list[dict],
-        opp_trace: list[dict],
-    ):
-        """
-        my_trace items: {"fen_key": str, "move": str, "cold_val": float, "hot_mood": str, "gaps": list[str]}
-        opp_trace items: {"fen_key": str, "move": str, "cold_val_after": float, "gaps": list[str]}
-        """
+    def record_episode(self, episode_id: int, final_outcome: float, my_trace: list[dict], opp_trace: list[dict]):
         if final_outcome < 0:
-            # Causal own-mistake memory: pinpoint steepest cold drops and retain emotional context
-            drops = []
-            for i in range(len(my_trace) - 1):
-                delta = my_trace[i + 1]["cold_val"] - my_trace[i]["cold_val"]
-                drops.append((delta, i))
+            drops = [
+                (my_trace[i + 1]["cold_val"] - my_trace[i]["cold_val"], i)
+                for i in range(len(my_trace) - 1)
+            ]
             drops.sort(key=lambda x: x[0])
-            turning_indices = [idx for _, idx in drops[:2]] or ([len(my_trace) - 1] if my_trace else [])
-
-            for idx in turning_indices:
+            turning = [idx for _, idx in drops[:2]] or ([len(my_trace) - 1] if my_trace else [])
+            for idx in turning:
                 if 0 <= idx < len(my_trace):
                     window = my_trace[max(0, idx - 2) : min(len(my_trace), idx + 2)]
-                    cold_delta = round(
-                        my_trace[min(len(my_trace) - 1, idx + 1)]["cold_val"] - my_trace[idx]["cold_val"],
-                        4,
-                    )
-                    salience = round(min(1.0, 0.4 + abs(cold_delta)), 3)
+                    delta = round(my_trace[min(len(my_trace) - 1, idx + 1)]["cold_val"] - my_trace[idx]["cold_val"], 4)
                     self.causal_mistakes.append(
                         {
                             "episode_id": episode_id,
                             "trigger_move": my_trace[idx]["move"],
                             "trigger_fen_key": my_trace[idx]["fen_key"],
                             "hot_mood_at_mistake": my_trace[idx].get("hot_mood", "neutral"),
-                            "cold_delta": cold_delta,
-                            "memory_salience": salience,
+                            "cold_delta": delta,
+                            "memory_salience": round(min(1.0, 0.4 + abs(delta)), 3),
                             "chain": [f"{w['move']}@{w['fen_key']}" for w in window],
                         }
                     )
-
-            # Opponent winning pattern memory: what the winning opponent played & what gaps they exploited
             for item in opp_trace:
-                k = item["fen_key"]
-                mv = item["move"]
                 entry = self.opponent_win_patterns.setdefault(
-                    k, {"moves": {}, "max_impact": 0.0, "exploited_gaps": []}
+                    item["fen_key"], {"moves": {}, "max_impact": 0.0, "exploited_gaps": []}
                 )
+                mv = item["move"]
                 entry["moves"][mv] = entry["moves"].get(mv, 0) + 1
                 entry["max_impact"] = round(max(entry["max_impact"], abs(item.get("cold_val_after", 0.0))), 4)
                 for g in item.get("gaps", []):
@@ -155,18 +117,14 @@ class CausalComparativeMemory:
                         entry["exploited_gaps"].append(g)
 
         elif final_outcome > 0:
-            # When we win, record our winning moves AND note gaps the opponent left behind
             for item in my_trace:
-                k = item["fen_key"]
+                entry = self.our_win_patterns.setdefault(item["fen_key"], {"moves": {}, "count": 0})
                 mv = item["move"]
-                entry = self.our_win_patterns.setdefault(k, {"moves": {}, "count": 0})
                 entry["moves"][mv] = entry["moves"].get(mv, 0) + 1
                 entry["count"] += 1
-
             for o_item in opp_trace[-6:]:
-                ok = o_item["fen_key"]
+                loss_gap = self.opponent_loss_gaps.setdefault(o_item["fen_key"], {"losing_moves": {}, "count": 0})
                 omv = o_item["move"]
-                loss_gap = self.opponent_loss_gaps.setdefault(ok, {"losing_moves": {}, "count": 0})
                 loss_gap["losing_moves"][omv] = loss_gap["losing_moves"].get(omv, 0) + 1
                 loss_gap["count"] += 1
 
@@ -176,11 +134,10 @@ class CausalComparativeMemory:
         mistake_moves = {}
         mistake_salience = {}
         for cm in self.causal_mistakes:
-            if cm.get("trigger_fen_key") == fen_key:
-                tm = cm.get("trigger_move")
-                if tm:
-                    mistake_moves[tm] = mistake_moves.get(tm, 0) + 1
-                    mistake_salience[tm] = max(mistake_salience.get(tm, 0.0), float(cm.get("memory_salience", 0.5)))
+            if cm.get("trigger_fen_key") == fen_key and cm.get("trigger_move"):
+                tm = cm["trigger_move"]
+                mistake_moves[tm] = mistake_moves.get(tm, 0) + 1
+                mistake_salience[tm] = max(mistake_salience.get(tm, 0.0), float(cm.get("memory_salience", 0.5)))
 
         opp_win = self.opponent_win_patterns.get(fen_key, {}).get("moves", {})
         our_win = self.our_win_patterns.get(fen_key, {}).get("moves", {})
@@ -199,22 +156,17 @@ class CausalComparativeMemory:
 
         gaps = board_gaps.get("gaps", [])
         if mistake_moves and candidates:
-            top_cand = candidates[0]
-            top_bad = list(mistake_moves.keys())[0]
-            hypothesis = (
-                f"Hypothesis [Avoid Pain & Replicate]: skip {top_bad} (past cold drop); "
-                f"test {top_cand} if cold evaluation confirms."
-            )
+            hypothesis = f"Avoid past mistake {list(mistake_moves.keys())[0]}; test {candidates[0]} if cold check agrees."
         elif gaps:
-            hypothesis = f"Hypothesis [Exploit Gap]: press {gaps[0]} while keeping cold evaluation sound."
+            hypothesis = f"Exploit gap {gaps[0]} while keeping cold evaluation sound."
         elif opp_win:
             top_opp = max(opp_win.items(), key=lambda kv: kv[1])[0]
-            hypothesis = f"Hypothesis [Replicate Winning Pattern]: test opponent winning move {top_opp} coherently."
+            hypothesis = f"Test opponent winning pattern {top_opp} under cold verification."
         elif our_win:
             top_our = max(our_win.items(), key=lambda kv: kv[1])[0]
-            hypothesis = f"Hypothesis [Repeat Proven Win]: build on prior winning move {top_our}."
+            hypothesis = f"Build on prior winning pattern {top_our}."
         else:
-            hypothesis = "Hypothesis [Build Structure & Probe]: create clean pressure without exposing vulnerabilities."
+            hypothesis = "Build clean structure and create pressure without exposing pieces."
 
         return {
             "avoid_moves": mistake_moves,
@@ -226,14 +178,6 @@ class CausalComparativeMemory:
 
 
 class HotColdExecutiveReferee:
-    """
-    Executive controller where:
-      - Hot modules (Ambition, Fear, Drive) shape attention focus, risk tolerance,
-        novelty/exploration rate, and memory salience.
-      - Cold calculation stays uncorrupted as the objective truth check.
-      - Self-Realization referees whether hot pressure is helping or distorting decisions.
-    """
-
     def __init__(self, memory_path: str = "causal_strategy_memory.json"):
         self.memory = CausalComparativeMemory(path=memory_path)
         self.gap_analyzer = GapAndPatternAnalyzer()
@@ -259,8 +203,6 @@ class HotColdExecutiveReferee:
             else {"gaps": [], "my_vulnerabilities": [], "has_attack_gap": False, "has_vulnerability": False}
         )
         comp = self.memory.comparative_analysis(fen_key, board_gaps)
-
-        # Hot executive modulation (attention, risk, exploration, memory depth)
         emotional_load = min(1.0, 0.45 * frustration + 0.35 * ambition_gap + 0.20 * max(0.0, drive_mult - 1.0))
 
         if board_gaps["has_vulnerability"] and frustration >= 0.4:
@@ -272,13 +214,12 @@ class HotColdExecutiveReferee:
         else:
             attention_focus = "BUILD_INITIATIVE_AND_STRUCTURE"
 
-        # Self-Realization referee decides how much hot priority weight is safe right now
         if emotional_load > 0.65 and awareness < 0.30:
             referee_mode = "REFEREE_COOL_HOT_OVERRIDE"
             priority_bias_weight = 0.14
             risk_tolerance = 0.25
             exploration_bonus = 0.04
-            memory_salience_mult = 1.35  # remember high-stress turns deeply
+            memory_salience_mult = 1.35
         elif ambition_gap >= 0.55 and awareness >= 0.35:
             referee_mode = "REFEREE_CHANNEL_AMBITION"
             priority_bias_weight = 0.36
