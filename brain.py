@@ -134,7 +134,6 @@ class UniversalBrain:
 
     @torch.no_grad()
     def predict_cold(self, env):
-        """Cold system prediction: objective board knowledge + policy network without hot warping."""
         self.net.eval()
         t = torch.tensor(env.get_encoded_state()).unsqueeze(0).to(self.device)
         logits, val = self.net(t)
@@ -180,7 +179,6 @@ class UniversalBrain:
         ranked = sorted(valid_actions, key=lambda a: float(policy_target[a]), reverse=True)
         moves = []
         seen = set()
-
         if board is not None and hasattr(env, "action_to_move"):
             for act in ranked[:10]:
                 mv = env.action_to_move(act)
@@ -188,7 +186,6 @@ class UniversalBrain:
                     seen.add(mv.uci())
                     moves.append(mv)
                     break
-
         for act in ranked:
             mv = env.action_to_move(act)
             if mv.uci() not in seen:
@@ -202,12 +199,11 @@ class UniversalBrain:
         board.push(move)
         try:
             key = " ".join(board.fen().split(" ")[:2])
-            repeat_count = sum(1 for k in self.recent_fens if k == key)
-            return -0.22 * repeat_count
+            return -0.22 * sum(1 for k in self.recent_fens if k == key)
         finally:
             board.pop()
 
-    def _comparative_move_adjustment(self, uci: str, exec_state: dict) -> float:
+    def _comparative_adjustment(self, uci: str, exec_state: dict) -> float:
         avoid = exec_state.get("avoid_moves", {})
         replicate = exec_state.get("replicate_moves", {})
         adj = 0.0
@@ -217,14 +213,7 @@ class UniversalBrain:
             adj -= min(0.28, 0.10 * avoid[uci])
         return adj
 
-    def _refine_with_layers(
-        self,
-        env,
-        policy_target: np.ndarray,
-        valid_actions: list[int],
-        fallback_action: int,
-        exec_state: dict,
-    ):
+    def _refine_with_layers(self, env, policy_target: np.ndarray, valid_actions: list[int], fallback_action: int, exec_state: dict):
         board = getattr(env, "board", None)
         if board is None or not hasattr(env, "action_to_move") or not hasattr(env, "move_to_action"):
             self.last_5layer_decision = None
@@ -256,10 +245,7 @@ class UniversalBrain:
             return fallback_action
 
         decision = self.five_layer_engine.choose_from_three_possibilities(board, three_moves)
-        conseq_map = {
-            mv.uci(): self.consequence_layer.analyze_move(board, mv)["net_consequence"]
-            for mv in three_moves
-        }
+        conseq_map = {mv.uci(): self.consequence_layer.analyze_move(board, mv)["net_consequence"] for mv in three_moves}
         rep_map = {mv.uci(): self._repetition_penalty(board, mv) for mv in three_moves}
         strat_map = {
             mv.uci(): (self.strategy_memory.score_move_from_memory(board, mv.uci()) if self.strategy_memory else 0.0)
@@ -269,13 +255,13 @@ class UniversalBrain:
 
         def iter_score(chain_item, step_idx, prev_score, ctx):
             uci = chain_item["my_move_1"]
-            cold_chain = float(chain_item["score"])
-            hot_priority = priority_w * (0.25 * conseq_map.get(uci, 0.0) + strat_map.get(uci, 0.0))
-            comp_adj = self._comparative_move_adjustment(uci, exec_state)
-            base = cold_chain + hot_priority + comp_adj + rep_map.get(uci, 0.0)
-            if step_idx == 1:
-                return base
-            return 0.5 * prev_score + 0.5 * base
+            base = (
+                float(chain_item["score"])
+                + priority_w * (0.25 * conseq_map.get(uci, 0.0) + strat_map.get(uci, 0.0))
+                + self._comparative_adjustment(uci, exec_state)
+                + rep_map.get(uci, 0.0)
+            )
+            return base if step_idx == 1 else (0.5 * prev_score + 0.5 * base)
 
         refined = self.iteration_engine.refine_scores(
             [c["my_move_1"] for c in decision.get("possibilities", [])],
@@ -316,6 +302,7 @@ class UniversalBrain:
         realization_snap = self.self_realization.summary(base_simulations)
 
         exec_state = self.executive_referee.referee_turn(
+            board=board,
             ambition_summary=ambition_snap,
             fear_summary=fear_snap,
             drive_summary=drive_snap,
@@ -326,7 +313,6 @@ class UniversalBrain:
 
         is_sharp = bool(board is not None and (board.is_check() or any(board.is_capture(m) for m in board.legal_moves)))
         sharp_mult = 1.4 if is_sharp else 1.0
-        # Hot modules modulate search budget & exploration without warping cold Q-values
         hot_sim_mult = 1.0 + 0.15 * float(exec_state.get("priority_bias_weight", 0.25))
         c_puct = self.self_realization.adaptive_c_puct + float(exec_state.get("exploration_bonus", 0.05))
         sims = max(20, min(90, int(round(base_simulations * sharp_mult * hot_sim_mult))))
@@ -342,19 +328,14 @@ class UniversalBrain:
             path = [node]
             done = False
             reward = 0.0
-
             while node.children and not done:
                 sqrt_v = math.sqrt(node.visits + 1)
                 best_score = -1e9
-                best_a = None
-                best_child = None
+                best_a = best_child = None
                 for a, child in node.children.items():
-                    u = c_puct * child.prior * sqrt_v / (1 + child.visits)
-                    score = -child.q_value + u
+                    score = -child.q_value + c_puct * child.prior * sqrt_v / (1 + child.visits)
                     if score > best_score:
-                        best_score = score
-                        best_a = a
-                        best_child = child
+                        best_score, best_a, best_child = score, a, child
                 reward, done = sim_env.step(best_a)
                 node = best_child
                 path.append(node)
@@ -375,36 +356,28 @@ class UniversalBrain:
         counts = np.zeros(self.action_size, dtype=np.float64)
         for a, child in root.children.items():
             counts[a] = child.visits
-
         total_visits = float(counts.sum())
+
         if temperature is None or temperature <= 1e-3 or total_visits <= 0:
             mcts_chosen = int(np.argmax(counts)) if total_visits > 0 else int(random.choice(valid_actions))
         else:
-            max_c = float(counts.max())
-            scaled = np.clip(counts / max(max_c, 1e-12), 0.0, 1.0)
-            p = scaled ** (1.0 / float(temperature))
+            p = np.clip(counts / max(float(counts.max()), 1e-12), 0.0, 1.0) ** (1.0 / float(temperature))
             p[~np.isfinite(p)] = 0.0
-            p_sum = float(p.sum())
-            if p_sum > 0:
-                p /= p_sum
+            if float(p.sum()) > 0:
+                p /= float(p.sum())
                 mcts_chosen = int(np.random.choice(self.action_size, p=p))
             else:
                 mcts_chosen = int(np.argmax(counts))
 
         policy_target = (counts / max(total_visits, 1.0)).astype(np.float32)
-
-        if use_five_layer_chain:
-            chosen = self._refine_with_layers(env, policy_target, valid_actions, mcts_chosen, exec_state)
-        else:
-            chosen = mcts_chosen
+        chosen = self._refine_with_layers(env, policy_target, valid_actions, mcts_chosen, exec_state) if use_five_layer_chain else mcts_chosen
+        if not use_five_layer_chain:
             self.last_5layer_decision = None
 
         if board is not None:
             self.recent_fens.append(fen_key)
 
-        confidence = float(-root.q_value)
-        if not math.isfinite(confidence):
-            confidence = 0.0
+        confidence = float(-root.q_value) if math.isfinite(float(-root.q_value)) else 0.0
         self.last_root_value = confidence
 
         winner = self.last_5layer_decision.get("winner") if self.last_5layer_decision else None
@@ -421,7 +394,6 @@ class UniversalBrain:
         if self.last_personality:
             realization_snap["personality"] = self.last_personality
 
-        label = action_label_fn(chosen) if action_label_fn else None
         self.self_observatory.record_turn(
             episode_id=episode_id,
             turn_idx=turn_idx,
@@ -432,7 +404,7 @@ class UniversalBrain:
             simulations_used=sims,
             realization_state=realization_snap,
             drive_state=drive_snap,
-            action_label=label,
+            action_label=action_label_fn(chosen) if action_label_fn else None,
         )
         return chosen, policy_target, confidence
 
@@ -483,8 +455,8 @@ class UniversalBrain:
 
         ambition_report = self.ideal_ambition.record_episode(final_outcome)
         fear_report = self.fear_of_losing.record_outcome(final_outcome, ambition_gap=ambition_report["ambition_gap"])
-
         realization_report = self.self_realization.observe_episode(episode_records, final_outcome, base_simulations)
+
         awareness_urgency = min(1.0, ambition_report["awareness_pressure"] * 0.5 + fear_report["awareness_boost"])
         if awareness_urgency > 0.25:
             self.self_realization.adaptive_c_puct = min(
@@ -527,10 +499,7 @@ class UniversalBrain:
                 t_vs = torch.tensor(np.array([b[2] for b in batch], dtype=np.float32)).unsqueeze(1).to(self.device)
 
                 logits, pred_v = self.net(states)
-                v_loss = F.mse_loss(pred_v, t_vs)
-                p_loss = -torch.sum(t_pis * F.log_softmax(logits, dim=-1), dim=-1).mean()
-                total = v_loss + p_loss
-
+                total = F.mse_loss(pred_v, t_vs) + (-torch.sum(t_pis * F.log_softmax(logits, dim=-1), dim=-1).mean())
                 self.optimizer.zero_grad()
                 total.backward()
                 self.optimizer.step()
